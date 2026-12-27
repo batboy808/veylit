@@ -362,7 +362,7 @@ private struct TodayPane: View {
             Section { PaneHeader(pane: .today, detail: "Your next meeting with a one-click Join, alarms, iPhone Live Activities, and alerts that matter.") }
             Section("Up Next") {
                 Toggle("Show my next meeting", isOn: $calendar).onChange(of: calendar) { _, _ in CalendarEngine.shared.refresh() }
-                LabeledContent("Calendar") { Text(cal.status).foregroundStyle(.secondary).lineLimit(2) }
+                LabeledContent("Calendar") { Text(cal.status).foregroundStyle(.secondary).lineLimit(3) }
                 if !cal.connected {
                     Button(cal.denied ? "Open Privacy Settings…" : "Connect Calendar…") {
                         if cal.denied, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars") { NSWorkspace.shared.open(url) }
@@ -373,7 +373,7 @@ private struct TodayPane: View {
                     Button("Add Account…") { CalendarEngine.addAccount() }
                 } label: {
                     Text("Use Google Calendar")
-                    Text("Choose Google, sign in, and leave Calendars on. Your meetings show up here by themselves.").font(.caption).foregroundStyle(.secondary)
+                    Text("If the account is already added with Calendars on, use Connect Calendar. Otherwise choose Google, sign in, and leave Calendars on.").font(.caption).foregroundStyle(.secondary)
                 }
             }
             Section {

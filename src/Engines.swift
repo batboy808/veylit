@@ -6,6 +6,7 @@ import AppKit
 import SwiftUI
 import CoreAudio
 import IOKit.ps
+import os
 @preconcurrency import EventKit
 
 // MARK: - Media engine
@@ -419,10 +420,16 @@ final class CalendarEngine {
     private let store = EKEventStore()
     private let queryStore = CalendarQueryStore()
     private let queue = DispatchQueue(label: "veylit.calendar", qos: .utility)
+    private let log = Logger(subsystem: "app.veylit.mac", category: "calendar")
     private var timer: Timer?
     private var observer: NSObjectProtocol?
     private var loading = false
     private var requesting = false
+    private var requestSerial = 0
+    /// Add Account only opens Internet Accounts. Keep the follow-up until Connect, deny, or a grant.
+    private var awaitingAccountReturn = false
+    private let accountHint = "Adding an account happens in System Settings. If yours is already listed with Calendars on, use Connect Calendar."
+    private let permissionOff = "Calendar access is off. You can turn it on in System Settings."
 
     func start() {
         observer = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: nil, queue: .main) { _ in
@@ -437,13 +444,32 @@ final class CalendarEngine {
 
     func refresh() {
         let model = CalendarModel.shared
-        guard P.showCalendar else { clear(); model.status = "Up Next is turned off."; return }
+        guard P.showCalendar else {
+            clear(); model.connected = false; model.denied = false; model.status = "Up Next is turned off."; return
+        }
         switch EKEventStore.authorizationStatus(for: .event) {
         case .fullAccess, .authorized:
+            awaitingAccountReturn = false
             model.connected = true; model.denied = false; load()
         case .notDetermined:
-            clear(); model.connected = false; model.status = "Calendar isn't connected yet."
+            clear(); model.connected = false
+            // A failed or unfinished request leaves TCC here. Keep the exit instead of offering Connect again.
+            if requesting {
+                model.denied = false
+                model.status = "Waiting for permission…"
+            } else if model.denied {
+                if model.status == "Waiting for permission…" || model.status == "Calendar isn't connected yet." || model.status == accountHint {
+                    model.status = permissionOff
+                }
+            } else if awaitingAccountReturn {
+                model.denied = false
+                model.status = accountHint
+            } else {
+                model.denied = false
+                model.status = "Calendar isn't connected yet."
+            }
         default:
+            awaitingAccountReturn = false
             clear(); model.connected = false; model.denied = true; model.status = "Calendar access is off in System Settings."
         }
     }
@@ -452,19 +478,77 @@ final class CalendarEngine {
     /// read them, so the sign-in stays between macOS and Google. Veylit never sees it.
     static func addAccount() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.Internet-Accounts-Settings.extension") { NSWorkspace.shared.open(url) }
+        shared.noteAccountSettingsOpened()
+    }
+
+    private func noteAccountSettingsOpened() {
+        // Without calendar access Veylit cannot see whether an account is already added, so this is guidance only.
+        guard !CalendarModel.shared.connected else { return }
+        awaitingAccountReturn = true
+        if !CalendarModel.shared.denied { CalendarModel.shared.status = accountHint }
     }
 
     func connect() {
         guard !requesting else { return }
         requesting = true
+        awaitingAccountReturn = false
+        requestSerial += 1
+        let serial = requestSerial
+        let before = EKEventStore.authorizationStatus(for: .event)
+        log.info("Connect started, status \(String(describing: before), privacy: .public)")
+        CalendarModel.shared.denied = false
         CalendarModel.shared.status = "Waiting for permission…"
-        store.requestFullAccessToEvents { granted, _ in
+        store.requestFullAccessToEvents { granted, error in
             Task { @MainActor in
-                CalendarEngine.shared.requesting = false
-                if !granted { CalendarModel.shared.denied = true }
-                CalendarEngine.shared.refresh()
+                CalendarEngine.shared.finishConnect(serial: serial, granted: granted, error: error)
             }
         }
+        // Long enough that a prompt the user is still answering is not treated as a failure.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25) {
+            Task { @MainActor in CalendarEngine.shared.connectTimedOut(serial: serial) }
+        }
+    }
+
+    private func finishConnect(serial: Int, granted: Bool, error: Error?) {
+        // A late answer still counts, unless a newer request has already started.
+        guard serial == requestSerial else { return }
+        requesting = false
+        let after = EKEventStore.authorizationStatus(for: .event)
+        if let error {
+            log.error("Connect finished, granted \(granted, privacy: .public), error \(error.localizedDescription, privacy: .public), status \(String(describing: after), privacy: .public)")
+        } else {
+            log.info("Connect finished, granted \(granted, privacy: .public), status \(String(describing: after), privacy: .public)")
+        }
+        if granted || after == .fullAccess || after == .authorized {
+            CalendarModel.shared.denied = false
+            refresh()
+            return
+        }
+        // Stay on the failure UI. refresh() would treat .notDetermined as a fresh Connect prompt.
+        clear()
+        CalendarModel.shared.connected = false
+        CalendarModel.shared.denied = true
+        if let error {
+            CalendarModel.shared.status = "Couldn't ask for calendar access. \(error.localizedDescription)"
+        } else {
+            CalendarModel.shared.status = permissionOff
+        }
+    }
+
+    private func connectTimedOut(serial: Int) {
+        guard serial == requestSerial, requesting else { return }
+        requesting = false
+        let status = EKEventStore.authorizationStatus(for: .event)
+        log.error("Connect timed out, status \(String(describing: status), privacy: .public)")
+        if status == .fullAccess || status == .authorized {
+            CalendarModel.shared.denied = false
+            refresh()
+            return
+        }
+        clear()
+        CalendarModel.shared.connected = false
+        CalendarModel.shared.denied = true
+        CalendarModel.shared.status = "The calendar permission request didn't finish."
     }
 
     private func clear() {
